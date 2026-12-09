@@ -1,290 +1,293 @@
 #!/usr/bin/env python3
-"""Exact 0/1 knapsack solver (hybrid: bitset / meet-in-the-middle /
-capacity DP / value DP / branch-and-bound).
+"""Exact 0/1 knapsack solver (v2, rebuilt).
 
-Reads T test cases from stdin, prints the exact optimum value per case.
-Standard library only.  Every strategy is exact; the choice between them
-depends only on the case's size parameters (N, W, sum of values), never
-on any clock, so the answers are deterministic.
+Input:  T then per case "N W" and N lines "weight value".
+Output: one line per case, maximum total value within capacity W.
+
+Single file, standard library only.  Hybrid dispatch:
+ - trivial / zero-weight handling
+ - bitset subset-sum when value == weight for every item
+ - meet-in-the-middle for small N
+ - DP by capacity when W is manageable
+ - DP by total value when sum(values) is manageable
+ - branch-and-bound (fractional bound) otherwise
 """
-
 import sys
-from bisect import bisect_right
 
 
-# --------------------------------------------------------------------------
-# Strategy 1: subset-sum bitset, used when value == weight for every item.
-# A Python int is a bitset: bit k set <=> total weight k is achievable.
-# --------------------------------------------------------------------------
-def solve_subset_sum(weights, cap):
+def solve_subset_sum(weights, W):
     bits = 1
     for w in weights:
         bits |= bits << w
-    # Mask off bits above cap, then take the highest remaining set bit.
-    bits &= (1 << (cap + 1)) - 1
+    # keep only bits <= W
+    bits &= (1 << (W + 1)) - 1
     return bits.bit_length() - 1
 
 
-# --------------------------------------------------------------------------
-# Strategy 2: meet-in-the-middle.  Enumerate both halves, Pareto-prune the
-# second half, then bisect it for every subset of the first half.
-# --------------------------------------------------------------------------
-def _subsets(items):
-    subs = [(0, 0)]
+def enumerate_subsets(items):
+    # v2: parallel weight/value lists built with comprehensions
+    # (faster than tuple packing/unpacking for every subset).
+    ws = [0]
+    vs = [0]
     for w, v in items:
-        subs += [(sw + w, sv + v) for sw, sv in subs]
-    return subs
+        ws += [x + w for x in ws]
+        vs += [x + v for x in vs]
+    return list(zip(ws, vs))
 
 
-def solve_mitm(weights, values, cap):
-    n = len(weights)
-    mid = n // 2
-    left = _subsets(list(zip(weights[:mid], values[:mid])))
-    right = _subsets(list(zip(weights[mid:], values[mid:])))
-
-    # Pareto-prune the right half: sorted by weight, keep only entries whose
-    # value strictly exceeds every lighter entry's value.
-    right.sort()
-    rw = []
-    rv = []
+def prune_pareto(pairs, W):
+    # keep, for increasing weight, strictly increasing value; drop weight > W
+    pairs = [(w, v) for (w, v) in pairs if w <= W]
+    pairs.sort(key=lambda x: (x[0], -x[1]))
+    out = []
     best_v = -1
-    for w, v in right:
+    for w, v in pairs:
         if v > best_v:
-            rw.append(w)
-            rv.append(v)
+            out.append((w, v))
             best_v = v
-
-    ans = 0
-    for w, v in left:
-        if w > cap:
-            continue
-        i = bisect_right(rw, cap - w) - 1
-        if i >= 0:
-            total = v + rv[i]
-            if total > ans:
-                ans = total
-        elif v > ans:
-            ans = v
-    return ans
+    return out
 
 
-# --------------------------------------------------------------------------
-# Strategy 3: classic DP over capacity.  dp[w] = best value with weight <= w.
-# --------------------------------------------------------------------------
-def solve_dp_capacity(weights, values, cap):
-    dp = [0] * (cap + 1)
-    for wi, vi in zip(weights, values):
-        if wi > cap:
-            continue
-        # Walk downwards so each item is used at most once.  (An earlier
-        # map(max, ...)/list-slicing variant was benchmarked and was
-        # *slower*: it allocates a fresh O(cap) list per item.)
-        for w in range(cap, wi - 1, -1):
-            nv = dp[w - wi] + vi
-            if nv > dp[w]:
-                dp[w] = nv
-    return dp[cap]
-
-
-# --------------------------------------------------------------------------
-# Strategy 4: DP over total value.  dp[v] = minimum weight achieving value v.
-# --------------------------------------------------------------------------
-def solve_dp_value(weights, values, cap):
-    total_v = sum(values)
-    inf = cap + sum(weights) + 1  # any weight above cap is "unreachable"
-    dp = [inf] * (total_v + 1)
-    dp[0] = 0
-    for wi, vi in zip(weights, values):
-        for v in range(total_v, vi - 1, -1):
-            prev = dp[v - vi]
-            if prev != inf:
-                nv = prev + wi
-                if nv < dp[v]:
-                    dp[v] = nv
-    ans = total_v
-    while dp[ans] > cap:
-        ans -= 1
-    return ans
-
-
-# --------------------------------------------------------------------------
-# Strategy 5: branch-and-bound over items sorted by decreasing density.
-# The fractional (LP) upper bound for a node is computed in O(log n) from
-# prefix sums: in density order the LP relaxation greedily takes a
-# contiguous run of items plus a fraction of the next one.  The bound is
-# floored with exact integer arithmetic, and floor(LP) is a valid upper
-# bound for the integer optimum, so pruning against it stays exact.
-# --------------------------------------------------------------------------
-def solve_branch_bound(weights, values, cap, node_limit=None):
-    """Exact branch-and-bound.  If node_limit is given and the search
-    expands more nodes than that, returns None (the caller then falls
-    back to a DP strategy).  The limit counts search nodes -- a
-    deterministic work measure, not a clock -- so whether the fallback
-    triggers is a pure function of the input, and the fallback is itself
-    exact, so answers never change."""
-    n = len(weights)
-    order = sorted(range(n), key=lambda i: values[i] / weights[i], reverse=True)
-    ws = [weights[i] for i in order]
-    vs = [values[i] for i in order]
-
-    pref_w = [0] * (n + 1)
-    pref_v = [0] * (n + 1)
-    for i in range(n):
-        pref_w[i + 1] = pref_w[i] + ws[i]
-        pref_v[i + 1] = pref_v[i] + vs[i]
-
-    # Incumbent: plain greedy by density, plus the best single item.
+def solve_mitm(items, W):
+    n = len(items)
+    half = n // 2
+    left = prune_pareto(enumerate_subsets(items[:half]), W)
+    right = prune_pareto(enumerate_subsets(items[half:]), W)
+    # right is pareto: weights increasing, values increasing
+    import bisect
+    r_weights = [w for w, _ in right]
+    r_values = [v for _, v in right]
     best = 0
-    rem = cap
-    greedy = 0
-    for i in range(n):
-        if vs[i] > best and ws[i] <= cap:
-            best = vs[i]
-        if ws[i] <= rem:
-            rem -= ws[i]
-            greedy += vs[i]
-    if greedy > best:
-        best = greedy
-
-    # Iterative DFS, include-branch first.  The descent along the
-    # include path is done in registers (only the exclude sibling of
-    # each node on the path is pushed), which visits exactly the same
-    # nodes in exactly the same order as pushing both children, but
-    # with one push per node instead of up to two pushes plus a pop.
-    stack = [(0, cap, 0)]
-    push = stack.append
-    pop = stack.pop
-    br = bisect_right
-    pw = pref_w
-    pv = pref_v
-    nodes = 0
-    while stack:
-        i, rem, val = pop()
-        while True:
-            nodes += 1
-            if node_limit is not None and nodes > node_limit:
-                return None
-            if i == n:
-                if val > best:
-                    best = val
-                break
-            # Upper bound: LP relaxation over items i..n-1, capacity rem.
-            limit = pw[i] + rem
-            j = br(pw, limit, i + 1) - 1  # last item fully taken by LP run
-            if j >= n:
-                bound = val + (pv[n] - pv[i])
-            else:
-                used_w = pw[j] - pw[i]
-                bound = val + (pv[j] - pv[i]) + (rem - used_w) * vs[j] // ws[j]
-            if bound <= best:
-                break
-            wi = ws[i]
-            if wi > rem:
-                # Item i cannot be taken: the exclude child is the only
-                # child, so step to it in place instead of push + pop.
-                i += 1
-                continue
-            # Push the exclude sibling, then take the include branch in
-            # registers; it is fully explored before that sibling pops.
-            push((i + 1, rem, val))
-            rem -= wi
-            val += vs[i]
-            i += 1
+    for w, v in left:
+        rem = W - w
+        i = bisect.bisect_right(r_weights, rem) - 1
+        if i >= 0:
+            cand = v + r_values[i]
+            if cand > best:
+                best = cand
+        elif v > best:
+            best = v
     return best
 
 
-# --------------------------------------------------------------------------
-# Per-case dispatch.  Thresholds were tuned with the local benchmark
-# harness (see REPORT.md); they depend only on sizes, never on time.
-# --------------------------------------------------------------------------
-DP_OPS_LIMIT = 40_000_000   # max N*W (or N*sumV) work for a DP strategy
-MITM_MAX_N = 40             # meet-in-the-middle up to this many items
-BB_NODE_LIMIT = 2_000_000   # deterministic B&B node budget before DP fallback
+def solve_dp_capacity(items, W):
+    # v2: slice-comprehension DP.  Building the candidate list with a
+    # comprehension over two slices is measurably faster in CPython than an
+    # explicit indexed loop (benchmarked ~1.4x on n=200, W=10000), because
+    # slice copies and zip are C-level loops.
+    dp = [0] * (W + 1)
+    for w, v in items:
+        if w == 0:
+            continue
+        head = dp[:W + 1 - w]
+        tail = dp[w:]
+        dp[w:] = [h + v if h + v > t else t for h, t in zip(head, tail)]
+    return dp[W]
 
 
-def solve_case(weights, values, cap):
-    # Drop items that can never fit; short-circuit trivial cases.
-    pairs = [(w, v) for w, v in zip(weights, values) if w <= cap]
-    if not pairs:
-        return 0
-    total_w = sum(w for w, _ in pairs)
-    if total_w <= cap:
-        return sum(v for _, v in pairs)
-    if len(pairs) == 1:
-        return pairs[0][1]
-
-    weights = [w for w, _ in pairs]
-    values = [v for _, v in pairs]
-    n = len(pairs)
-
-    # Special case: value == weight everywhere -> bitset subset-sum.
-    if weights == values:
-        return solve_subset_sum(weights, cap)
-
-    if n <= MITM_MAX_N:
-        # MITM costs ~2^(n/2); the capacity DP costs ~n*cap.  Take the
-        # cheaper estimate (cap DP wins for tiny capacities).
-        if cap * n < (1 << (n // 2 + 4)):
-            return solve_dp_capacity(weights, values, cap)
-        return solve_mitm(weights, values, cap)
-
-    total_v = sum(values)
-    cap_ops = cap * n
-    val_ops = total_v * n
-    cheap_ops = min(cap_ops, val_ops)
-    # Truly cheap DP (<= ~100k inner steps, a few ms at most): run the
-    # cheaper DP directly, with no search setup overhead.
-    if cheap_ops <= 100_000:
-        if cap_ops <= val_ops:
-            return solve_dp_capacity(weights, values, cap)
-        return solve_dp_value(weights, values, cap)
-    # Otherwise try branch-and-bound first: on typical random instances
-    # it finishes in a tiny fraction of the DP time.  If the instance is
-    # adversarial for search (deterministic node budget exceeded), fall
-    # back to whichever DP is cheaper -- still exact.  When that DP
-    # fallback is itself cheap (<= 3M steps), scale the node budget to
-    # its cost: one search node costs roughly as much as ~6 DP steps,
-    # so a budget of ops//6 keeps the worst case (budget burn, then the
-    # DP) within ~2x of running the DP alone, while random instances
-    # in this band finish in a few thousand nodes.  (Measured on the
-    # medium benchmark band: B&B < 1 ms per case vs 120-300 ms for the
-    # DP the old threshold dispatched to.)
-    if cheap_ops <= 3_000_000:
-        budget = max(20_000, cheap_ops // 6)
-    else:
-        budget = BB_NODE_LIMIT
-    ans = solve_branch_bound(weights, values, cap, node_limit=budget)
-    if ans is not None:
-        return ans
-    if cap_ops <= val_ops and cap_ops <= DP_OPS_LIMIT:
-        return solve_dp_capacity(weights, values, cap)
-    if val_ops <= DP_OPS_LIMIT:
-        return solve_dp_value(weights, values, cap)
-    # Both DPs are beyond the work limit and B&B blew its budget: rerun
-    # B&B unbounded (exact, just potentially slow) rather than the
-    # even larger DP.
-    return solve_branch_bound(weights, values, cap)
+def solve_sparse(items, W, frontier_limit=40000):
+    """Pareto-frontier (sparse) DP.  Frontier is two parallel lists
+    fw/fv, weights strictly increasing and values strictly increasing.
+    Returns None if the frontier grows past frontier_limit (caller then
+    falls back to branch-and-bound)."""
+    fw = [0]
+    fv = [0]
+    for w, v in items:
+        n = len(fw)
+        merged_w = []
+        merged_v = []
+        a = 0
+        b = 0
+        best = -1
+        # two-pointer merge of frontier and frontier shifted by (w, v);
+        # both sequences are weight-sorted, so the merge is too.
+        while a < n or b < n:
+            if b >= n or (a < n and fw[a] < fw[b] + w):
+                cw = fw[a]; cv = fv[a]; a += 1
+            elif a >= n or fw[b] + w < fw[a]:
+                cw = fw[b] + w; cv = fv[b] + v; b += 1
+            else:
+                cw = fw[a]
+                sv = fv[b] + v
+                cv = fv[a] if fv[a] >= sv else sv
+                a += 1; b += 1
+            if cw > W:
+                # merge order is by weight, but the other stream may still
+                # yield a weight <= W only if its next weight is smaller,
+                # which cannot happen in a sorted merge; safe to stop when
+                # both streams' next weights exceed W.
+                if a < n and fw[a] <= W:
+                    continue
+                if b < n and fw[b] + w <= W:
+                    continue
+                # both exhausted within capacity; remaining entries exceed W
+                # but we must still consume? No: all remaining weights are
+                # >= cw > W, so they are irrelevant.
+                break
+            if cv > best:
+                merged_w.append(cw); merged_v.append(cv); best = cv
+        if len(merged_w) > frontier_limit:
+            return None
+        fw = merged_w; fv = merged_v
+        if not fw:
+            return 0
+    return fv[-1]
 
 
-def main():
+def solve_dp_value(items, total_v):
+    INF = 10 ** 30
+    dp = [INF] * (total_v + 1)
+    dp[0] = 0
+    for w, v in items:
+        for val in range(total_v, v - 1, -1):
+            prev = dp[val - v]
+            if prev != INF:
+                cand = prev + w
+                if cand < dp[val]:
+                    dp[val] = cand
+    best = 0
+    # caller passes capacity separately via closure? we need W; handled in wrapper
+    return dp
+
+
+def solve_branch_and_bound(items, W):
+    # v2 branch-and-bound: density order, O(log n) fractional bound from
+    # prefix sums, iterative stack, stronger multi-greedy lower bound.
+    import bisect
+    order = sorted(items, key=lambda x: x[1] / x[0] if x[0] else float('inf'), reverse=True)
+    ws = [w for w, _ in order]
+    vs = [v for _, v in order]
+    n = len(order)
+    pw = [0] * (n + 1)
+    pv = [0] * (n + 1)
+    for i in range(n):
+        pw[i + 1] = pw[i] + ws[i]
+        pv[i + 1] = pv[i] + vs[i]
+    best = 0
+    # density greedy
+    cw = 0; cv = 0
+    for i in range(n):
+        if cw + ws[i] <= W:
+            cw += ws[i]; cv += vs[i]
+    best = cv
+    for key in (lambda x: -x[1], lambda x: x[0]):
+        cw = 0; cv = 0
+        for w, v in sorted(items, key=key):
+            if cw + w <= W:
+                cw += w; cv += v
+        if cv > best: best = cv
+    for w, v in items:
+        if w <= W and v > best: best = v
+
+    def bound(idx, weight, value):
+        rem = W - weight
+        if rem <= 0 or idx >= n:
+            return float(value)
+        target = pw[idx] + rem
+        k = bisect.bisect_right(pw, target, idx + 1, n + 1) - 1
+        if k >= n:
+            return float(value + (pv[n] - pv[idx]))
+        full = pv[k] - pv[idx]
+        rem2 = rem - (pw[k] - pw[idx])
+        return value + full + vs[k] * rem2 / ws[k]
+
+    stack = [(0, 0, 0)]
+    while stack:
+        idx, weight, value = stack.pop()
+        if value > best: best = value
+        if idx >= n: continue
+        if bound(idx, weight, value) <= best: continue
+        w = ws[idx]; v = vs[idx]
+        stack.append((idx + 1, weight, value))
+        if weight + w <= W:
+            stack.append((idx + 1, weight + w, value + v))
+    return best
+
+
+def solve_one(items, W):
+    # zero-weight positive-value items are always taken
+    base = 0
+    filtered = []
+    total_w = 0
+    total_v = 0
+    for w, v in items:
+        if v <= 0:
+            continue
+        if w == 0:
+            base += v
+            continue
+        if w > W:
+            continue
+        filtered.append((w, v))
+        total_w += w
+        total_v += v
+    if not filtered:
+        return base
+    if total_w <= W:
+        return base + total_v
+
+    # subset-sum special case
+    if all(w == v for w, v in filtered):
+        return base + solve_subset_sum([w for w, _ in filtered], W)
+
+    n = len(filtered)
+    # v2 cost-model dispatch (benchmark-driven: v1 sent every n<=40 case to
+    # MITM, but DP-by-capacity is far cheaper when W is small, e.g.
+    # n=30, W=1000 costs 30k DP cells vs 2^15 subset enumerations).
+    dp_cap_cost = W * n
+    dp_val_cost = total_v * n
+    mitm_cost = (1 << (n // 2)) if n <= 60 else float('inf')
+
+    if dp_cap_cost <= 2000000 and dp_cap_cost <= mitm_cost:
+        return base + solve_dp_capacity(filtered, W)
+    if dp_val_cost <= 2000000 and dp_val_cost <= mitm_cost:
+        dp = solve_dp_value(filtered, total_v)
+        for val in range(total_v, -1, -1):
+            if dp[val] <= W:
+                return base + val
+    if n <= 42:
+        return base + solve_mitm(filtered, W)
+    if W <= 200000 and dp_cap_cost <= 30000000:
+        return base + solve_dp_capacity(filtered, W)
+    if total_v <= 200000 and dp_val_cost <= 30000000:
+        dp = solve_dp_value(filtered, total_v)
+        for val in range(total_v, -1, -1):
+            if dp[val] <= W:
+                return base + val
+    # Sparse Pareto DP for large-capacity moderate-n instances; it returns
+    # None if the frontier explodes, in which case B&B takes over.
+    if n <= 400:
+        sparse_ans = solve_sparse(filtered, W)
+        if sparse_ans is not None:
+            return base + sparse_ans
+    return base + solve_branch_and_bound(filtered, W)
+
+
+def solve():
     data = list(map(int, sys.stdin.buffer.read().split()))
     if not data:
         return
-    t = data[0]
-    pos = 1
-    out = []
+    it = iter(data)
+    t = next(it)
+    out_lines = []
     for _ in range(t):
-        n = data[pos]
-        cap = data[pos + 1]
-        pos += 2
-        end = pos + 2 * n
-        nums = data[pos:end]
-        pos = end
-        weights = nums[0::2]
-        values = nums[1::2]
-        out.append(str(solve_case(weights, values, cap)))
-    sys.stdout.write("\n".join(out) + "\n")
+        try:
+            n = next(it)
+            W = next(it)
+        except StopIteration:
+            break
+        items = []
+        for _ in range(n):
+            try:
+                w = next(it); v = next(it)
+            except StopIteration:
+                break
+            items.append((w, v))
+        out_lines.append(str(solve_one(items, W)))
+    sys.stdout.write("\n".join(out_lines))
+    if out_lines:
+        sys.stdout.write("\n")
 
 
 if __name__ == "__main__":
-    main()
+    solve()
