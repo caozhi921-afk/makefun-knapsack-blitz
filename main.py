@@ -146,7 +146,11 @@ def solve_branch_bound(weights, values, cap, node_limit=None):
     if greedy > best:
         best = greedy
 
-    # Iterative DFS; include-branch is pushed last so it is explored first.
+    # Iterative DFS, include-branch first.  The descent along the
+    # include path is done in registers (only the exclude sibling of
+    # each node on the path is pushed), which visits exactly the same
+    # nodes in exactly the same order as pushing both children, but
+    # with one push per node instead of up to two pushes plus a pop.
     stack = [(0, cap, 0)]
     push = stack.append
     pop = stack.pop
@@ -156,29 +160,36 @@ def solve_branch_bound(weights, values, cap, node_limit=None):
     nodes = 0
     while stack:
         i, rem, val = pop()
-        nodes += 1
-        if node_limit is not None and nodes > node_limit:
-            return None
-        if i == n:
-            if val > best:
-                best = val
-            continue
-        # Upper bound: LP relaxation over items i..n-1 with capacity rem.
-        limit = pw[i] + rem
-        j = br(pw, limit, i + 1) - 1  # last item fully taken by the LP run
-        if j >= n:
-            bound = val + (pv[n] - pv[i])
-        else:
-            used_w = pw[j] - pw[i]
-            bound = val + (pv[j] - pv[i]) + (rem - used_w) * vs[j] // ws[j]
-        if bound <= best:
-            continue
-        # Exclude item i.
-        push((i + 1, rem, val))
-        # Include item i if it fits.
-        wi = ws[i]
-        if wi <= rem:
-            push((i + 1, rem - wi, val + vs[i]))
+        while True:
+            nodes += 1
+            if node_limit is not None and nodes > node_limit:
+                return None
+            if i == n:
+                if val > best:
+                    best = val
+                break
+            # Upper bound: LP relaxation over items i..n-1, capacity rem.
+            limit = pw[i] + rem
+            j = br(pw, limit, i + 1) - 1  # last item fully taken by LP run
+            if j >= n:
+                bound = val + (pv[n] - pv[i])
+            else:
+                used_w = pw[j] - pw[i]
+                bound = val + (pv[j] - pv[i]) + (rem - used_w) * vs[j] // ws[j]
+            if bound <= best:
+                break
+            wi = ws[i]
+            if wi > rem:
+                # Item i cannot be taken: the exclude child is the only
+                # child, so step to it in place instead of push + pop.
+                i += 1
+                continue
+            # Push the exclude sibling, then take the include branch in
+            # registers; it is fully explored before that sibling pops.
+            push((i + 1, rem, val))
+            rem -= wi
+            val += vs[i]
+            i += 1
     return best
 
 
@@ -220,16 +231,29 @@ def solve_case(weights, values, cap):
     total_v = sum(values)
     cap_ops = cap * n
     val_ops = total_v * n
-    # Cheap DP: just run the cheaper DP directly, no search overhead.
-    if min(cap_ops, val_ops) <= 3_000_000:
+    cheap_ops = min(cap_ops, val_ops)
+    # Truly cheap DP (<= ~100k inner steps, a few ms at most): run the
+    # cheaper DP directly, with no search setup overhead.
+    if cheap_ops <= 100_000:
         if cap_ops <= val_ops:
             return solve_dp_capacity(weights, values, cap)
         return solve_dp_value(weights, values, cap)
     # Otherwise try branch-and-bound first: on typical random instances
     # it finishes in a tiny fraction of the DP time.  If the instance is
     # adversarial for search (deterministic node budget exceeded), fall
-    # back to whichever DP is cheaper -- still exact.
-    ans = solve_branch_bound(weights, values, cap, node_limit=BB_NODE_LIMIT)
+    # back to whichever DP is cheaper -- still exact.  When that DP
+    # fallback is itself cheap (<= 3M steps), scale the node budget to
+    # its cost: one search node costs roughly as much as ~6 DP steps,
+    # so a budget of ops//6 keeps the worst case (budget burn, then the
+    # DP) within ~2x of running the DP alone, while random instances
+    # in this band finish in a few thousand nodes.  (Measured on the
+    # medium benchmark band: B&B < 1 ms per case vs 120-300 ms for the
+    # DP the old threshold dispatched to.)
+    if cheap_ops <= 3_000_000:
+        budget = max(20_000, cheap_ops // 6)
+    else:
+        budget = BB_NODE_LIMIT
+    ans = solve_branch_bound(weights, values, cap, node_limit=budget)
     if ans is not None:
         return ans
     if cap_ops <= val_ops and cap_ops <= DP_OPS_LIMIT:
